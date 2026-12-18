@@ -12,6 +12,7 @@ import (
 	rmsvc "github.com/dcm-project/control-plane/internal/sp/service/resource_manager"
 	"github.com/dcm-project/control-plane/internal/sp/store"
 	"github.com/dcm-project/control-plane/internal/sp/store/model"
+	"github.com/dcm-project/control-plane/internal/udlm/machinevm"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go/jetstream"
 	. "github.com/onsi/ginkgo/v2"
@@ -25,10 +26,29 @@ import (
 // agent-routed CreateInstance/ReassignAgent paths without a real NATS server.
 type stubJetStream struct {
 	jetstream.JetStream
+	publishCount int
 }
 
 func (s *stubJetStream) Publish(_ context.Context, _ string, _ []byte, _ ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	s.publishCount++
 	return &jetstream.PubAck{}, nil
+}
+
+func validVMInstanceSpec() map[string]any {
+	return map[string]any{
+		"service_type":  machinevm.ServiceTypeName,
+		"metadata":      map[string]any{"name": "test-vm"},
+		"resource_type": machinevm.ResourceType,
+		"type_ref":      machinevm.TypeRef,
+		"fields": map[string]any{
+			"cpu":      map[string]any{"count": float64(2)},
+			"memory":   map[string]any{"size": "4Gi"},
+			"guest_os": map[string]any{"type": "rhel-9"},
+			"disks": []any{
+				map[string]any{"name": "boot", "size": "50Gi"},
+			},
+		},
+	}
 }
 
 func ptrString(s string) *string { return &s }
@@ -38,6 +58,7 @@ var _ = Describe("InstanceService", func() {
 		db              *gorm.DB
 		dataStore       store.Store
 		instanceService *rmsvc.InstanceService
+		jetStream       *stubJetStream
 		ctx             context.Context
 	)
 
@@ -51,7 +72,8 @@ var _ = Describe("InstanceService", func() {
 		Expect(db.Create(&agentmodel.Agent{ID: uuid.New().String(), Name: "test-agent", TopicName: "dcm.agent.test-agent", HealthStatus: agentmodel.AgentHealthStatusReady, ServiceTypes: []string{"vm", "container"}}).Error).NotTo(HaveOccurred())
 
 		dataStore = store.NewStore(db)
-		pub := messaging.NewPublisher(&stubJetStream{})
+		jetStream = &stubJetStream{}
+		pub := messaging.NewPublisher(jetStream)
 		instanceService = rmsvc.NewInstanceService(dataStore, pub, agentStoreImpl.NewAgent(db))
 		ctx = context.Background()
 	})
@@ -61,10 +83,9 @@ var _ = Describe("InstanceService", func() {
 	})
 
 	Describe("CreateInstance (agent-routed provisioning)", func() {
-		It("creates instance with pending status via agent NATS", func() {
-			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 2, "memory": "4GB", "service_type": "vm"},
-			}
+		It("creates a complete valid VM instance and publishes it via agent NATS", func() {
+			spec := validVMInstanceSpec()
+			req := &resource_manager.ServiceTypeInstance{Spec: spec}
 
 			result, err := instanceService.CreateInstance(ctx, req, nil, "test-agent")
 
@@ -75,11 +96,36 @@ var _ = Describe("InstanceService", func() {
 			var stored model.ServiceTypeInstance
 			Expect(db.First(&stored, "id = ?", *result.Id).Error).NotTo(HaveOccurred())
 			Expect(stored.Status).To(Equal("pending"))
+			Expect(stored.Spec).To(Equal(spec))
+			Expect(jetStream.publishCount).To(Equal(1))
 		})
+
+		DescribeTable("rejects a VM spec missing a required envelope binding before store or publish",
+			func(field string, expectedError string) {
+				spec := validVMInstanceSpec()
+				delete(spec, field)
+				req := &resource_manager.ServiceTypeInstance{Spec: spec}
+
+				_, err := instanceService.CreateInstance(ctx, req, nil, "test-agent")
+
+				Expect(err).To(HaveOccurred())
+				var svcErr *service.ServiceError
+				Expect(errors.As(err, &svcErr)).To(BeTrue())
+				Expect(svcErr.Code).To(Equal(service.ErrCodeValidation))
+				Expect(svcErr.Message).To(ContainSubstring(expectedError))
+
+				var rowCount int64
+				Expect(db.Model(&model.ServiceTypeInstance{}).Count(&rowCount).Error).NotTo(HaveOccurred())
+				Expect(rowCount).To(BeZero(), "validation should happen before the DB row is created")
+				Expect(jetStream.publishCount).To(BeZero(), "validation should happen before NATS publish")
+			},
+			Entry("missing resource_type", "resource_type", "spec.resource_type"),
+			Entry("missing type_ref", "type_ref", "spec.type_ref"),
+		)
 
 		It("sets service_type from spec", func() {
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 2, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 
 			result, err := instanceService.CreateInstance(ctx, req, nil, "test-agent")
@@ -93,7 +139,7 @@ var _ = Describe("InstanceService", func() {
 		It("creates instance with specified ID", func() {
 			specifiedID := uuid.New().String()
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 1, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 
 			result, err := instanceService.CreateInstance(ctx, req, &specifiedID, "test-agent")
@@ -105,7 +151,7 @@ var _ = Describe("InstanceService", func() {
 		It("returns conflict error for duplicate ID", func() {
 			specifiedID := uuid.New().String()
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 1, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 
 			_, err := instanceService.CreateInstance(ctx, req, &specifiedID, "test-agent")
@@ -181,7 +227,7 @@ var _ = Describe("InstanceService", func() {
 
 		It("returns validation error when agentName is empty instead of creating an orphan pending row", func() {
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 2, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 
 			_, err := instanceService.CreateInstance(ctx, req, nil, "")
@@ -200,7 +246,7 @@ var _ = Describe("InstanceService", func() {
 
 		It("returns validation error when agentName is whitespace only", func() {
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 2, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 
 			_, err := instanceService.CreateInstance(ctx, req, nil, "   ")
@@ -245,7 +291,7 @@ var _ = Describe("InstanceService", func() {
 	Describe("GetOutputSpec", func() {
 		It("returns persisted output_spec", func() {
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 2, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 			created, err := instanceService.CreateInstance(ctx, req, nil, "test-agent")
 			Expect(err).NotTo(HaveOccurred())
@@ -551,7 +597,7 @@ var _ = Describe("InstanceService", func() {
 	Describe("Agent validation", func() {
 		It("rejects creation when agent is not found", func() {
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 2, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 
 			_, err := instanceService.CreateInstance(ctx, req, nil, "nonexistent-agent")
@@ -572,7 +618,7 @@ var _ = Describe("InstanceService", func() {
 			}).Error).NotTo(HaveOccurred())
 
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 2, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 
 			_, err := instanceService.CreateInstance(ctx, req, nil, "unavailable-agent")
@@ -593,7 +639,7 @@ var _ = Describe("InstanceService", func() {
 			}).Error).NotTo(HaveOccurred())
 
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 2, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 
 			_, err := instanceService.CreateInstance(ctx, req, nil, "congested-agent")
@@ -614,7 +660,7 @@ var _ = Describe("InstanceService", func() {
 			}).Error).NotTo(HaveOccurred())
 
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 2, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 
 			_, err := instanceService.CreateInstance(ctx, req, nil, "container-only-agent")
@@ -628,7 +674,7 @@ var _ = Describe("InstanceService", func() {
 
 		It("accepts creation when agent is ready and serves the service type", func() {
 			req := &resource_manager.ServiceTypeInstance{
-				Spec: map[string]interface{}{"cpu": 2, "service_type": "vm"},
+				Spec: validVMInstanceSpec(),
 			}
 
 			result, err := instanceService.CreateInstance(ctx, req, nil, "test-agent")

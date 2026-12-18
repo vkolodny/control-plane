@@ -18,6 +18,7 @@ import (
 	"github.com/dcm-project/control-plane/internal/catalog/store"
 	"github.com/dcm-project/control-plane/internal/catalog/store/model"
 	"github.com/dcm-project/control-plane/internal/catalog/testutil"
+	"github.com/dcm-project/control-plane/internal/udlm/machinevm"
 )
 
 func buildGraphSpec(builder *service.SpecBuilder, ctx context.Context, catalogItemId string, userValues []v1alpha1.UserValue) (map[string]any, error) {
@@ -727,6 +728,75 @@ var _ = Describe("BuildResourceGraph (single resource)", func() {
 			Expect(result["disk"].(map[string]any)["size_gb"]).To(BeNumerically("==", 200))
 		})
 	})
+})
+
+var _ = Describe("BuildResourceGraph (VM envelope injection)", func() {
+	var (
+		ctx     context.Context
+		db      *gorm.DB
+		str     store.Store
+		builder *service.SpecBuilder
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		db, err = gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+			Logger: logger.Discard,
+		})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(db.Exec("PRAGMA foreign_keys = ON").Error).To(Succeed())
+		err = db.AutoMigrate(&model.ServiceType{}, &model.CatalogItem{}, &model.CatalogItemInstance{})
+		Expect(err).ToNot(HaveOccurred())
+		str = store.NewStore(db, slog.Default())
+		builder = service.NewSpecBuilderForTest(str)
+	})
+
+	AfterEach(func() {
+		if str != nil {
+			Expect(str.Close()).To(Succeed())
+		}
+	})
+
+	DescribeTable("injects the pinned Machine.VM envelope bindings",
+		func(serviceTypeSpec map[string]any) {
+			ensureServiceTypeWithSpec(ctx, str, "vm-envelope-st", machinevm.ServiceTypeName, serviceTypeSpec)
+			ensureCatalogItemWithFields(ctx, str, "ci-vm-envelope", machinevm.ServiceTypeName, []model.FieldConfiguration{})
+
+			spec, err := buildGraphSpec(builder, ctx, "ci-vm-envelope", nil)
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(spec["service_type"]).To(Equal(machinevm.ServiceTypeName))
+			Expect(spec["resource_type"]).To(Equal(machinevm.ResourceType))
+			Expect(spec["type_ref"]).To(Equal(machinevm.TypeRef))
+		},
+		Entry("when the ServiceType row omits them", map[string]any{
+			"service_type": machinevm.ServiceTypeName,
+			"metadata":     map[string]any{"name": "test-vm"},
+			"fields": map[string]any{
+				"cpu":      map[string]any{"count": float64(2)},
+				"memory":   map[string]any{"size": "4Gi"},
+				"guest_os": map[string]any{"type": "rhel-9"},
+				"disks": []any{
+					map[string]any{"name": "boot", "size": "50Gi"},
+				},
+			},
+		}),
+		Entry("when the ServiceType row has stale values", map[string]any{
+			"service_type":  machinevm.ServiceTypeName,
+			"metadata":      map[string]any{"name": "test-vm"},
+			"resource_type": "Compute.VM",
+			"type_ref":      "https://example.invalid/Machine.VM/0.0.0",
+			"fields": map[string]any{
+				"cpu":      map[string]any{"count": float64(2)},
+				"memory":   map[string]any{"size": "4Gi"},
+				"guest_os": map[string]any{"type": "rhel-9"},
+				"disks": []any{
+					map[string]any{"name": "boot", "size": "50Gi"},
+				},
+			},
+		}),
+	)
 })
 
 var _ = Describe("BuildResourceGraph (multi-resource)", func() {

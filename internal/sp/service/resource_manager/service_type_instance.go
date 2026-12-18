@@ -17,6 +17,7 @@ import (
 	"github.com/dcm-project/control-plane/internal/sp/store"
 	"github.com/dcm-project/control-plane/internal/sp/store/model"
 	rmstore "github.com/dcm-project/control-plane/internal/sp/store/resource_manager"
+	"github.com/dcm-project/control-plane/internal/udlm/machinevm"
 	"github.com/google/uuid"
 )
 
@@ -58,6 +59,9 @@ func (s *InstanceService) CreateInstance(ctx context.Context, request *resource_
 		return nil, service.NewUnavailableError("nats publisher unavailable, cannot dispatch to agent")
 	}
 	if err := s.validateAgent(ctx, agentName, serviceType); err != nil {
+		return nil, err
+	}
+	if err := validateSpec(serviceType, request.Spec); err != nil {
 		return nil, err
 	}
 
@@ -162,6 +166,16 @@ func (s *InstanceService) ReassignAgent(ctx context.Context, instanceID string, 
 	}
 
 	log.Info("Instance reassigned to new agent", "instance_id", instanceID, "agent_name", agentName)
+	return nil
+}
+
+func validateSpec(serviceType string, spec map[string]any) error {
+	if serviceType != machinevm.ServiceTypeName {
+		return nil
+	}
+	if err := machinevm.ValidateDCMSpec(spec); err != nil {
+		return service.NewValidationError(fmt.Sprintf("invalid vm spec: %v", err))
+	}
 	return nil
 }
 

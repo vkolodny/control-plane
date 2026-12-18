@@ -101,6 +101,12 @@ func (b *specBuilder) buildResourceSpecFromFields(
 	// 2.1. Set service_type from the ServiceType instance
 	specMap[ServiceTypeKey] = serviceType.ServiceType
 
+	// 2.2. Set DCM-owned VM binding fields from the pinned UDLM contract.
+	if serviceTypeName == machinevm.ServiceTypeName {
+		specMap["resource_type"] = machinevm.ResourceType
+		specMap["type_ref"] = machinevm.TypeRef
+	}
+
 	// 3. Build a lookup map of catalog resource fields by path
 	fieldsByPath := make(map[string]model.FieldConfiguration)
 	for _, field := range fields {
